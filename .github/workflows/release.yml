@@ -1,0 +1,185 @@
+name: Release
+
+# Publishes the go-micro-aerospike Go module to JFrog (connect go-dev-local) via
+# aerospike/shared-workflows: build -> GPG sign -> deploy -> release bundle -> promote.
+#
+# Runs in one of two modes, resolved by the `version` job:
+#   release  push of a version tag (vX.Y.Z or vX.Y.Z-pre). If a VERSION file exists, the tag
+#            minus its leading v must equal it. Deploys, creates the release bundle, and promotes
+#            it to DEV and TEST. TEST -> PROD is done in JFrog by a maintainer.
+#   dev      workflow_dispatch on any branch. Deploys the selected commit under its Go
+#            pseudo-version (v0.0.0-<time>-<hash> style) and creates no release bundle. The
+#            dry-run input builds and signs without uploading.
+#
+# The module zip is produced by `go mod download` straight from this GitHub repository
+# (GOPROXY=direct), which is the same code path proxy.golang.org uses, so the zip and its h1:
+# hash match what Go consumers get from the public proxy. The shared deploy stage detects the
+# Go module zip and uploads it, with generated .mod and .info files and the .asc signature, in
+# the GOPROXY layout: github.com/aerospike/go-micro-aerospike/@v/<version>.{zip,zip.asc,mod,info}
+#
+# Public consumers still get the module from proxy.golang.org, which picks up the tag on its own.
+
+on:
+  push:
+    tags:
+      - v[0-9]+.[0-9]+.[0-9]+*
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: Build and sign without uploading anything to JFrog
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  MODULE: github.com/aerospike/go-micro-aerospike
+
+jobs:
+  version:
+    name: Resolve Version
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      revision: ${{ steps.v.outputs.revision }}
+      is-release: ${{ steps.v.outputs.is-release }}
+      dry-run: ${{ steps.v.outputs.dry-run }}
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        with:
+          egress-policy: audit
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Resolve mode and version
+        id: v
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+          DRY_RUN_INPUT: ${{ inputs.dry-run }}
+        run: |
+          set -euo pipefail
+          # Gated on the event rather than the ref: a dispatch can also be started from a tag in
+          # the web UI, and that must stay a dev build.
+          if [ "$EVENT" = "push" ]; then
+            version="$REF_NAME"
+            if ! echo "$version" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+              echo "::error::tag ${version} is not a semver tag (vMAJOR.MINOR.PATCH[-pre])"
+              exit 1
+            fi
+            if [ -f VERSION ]; then
+              file_version="$(tr -d '[:space:]' < VERSION)"
+              if [ "${version#v}" != "$file_version" ]; then
+                echo "::error::tag ${version} does not match VERSION file (${file_version})"
+                exit 1
+              fi
+            fi
+            revision="$version"
+            is_release=true
+            dry_run=false
+          else
+            # The Go pseudo-version of the commit, as the go command (and the public proxy)
+            # would compute it. Derived rather than accepted as an input, so a dispatch can
+            # never overwrite a release.
+            version="$(cd "$RUNNER_TEMP" && GOPROXY=direct GOSUMDB=off GOFLAGS=-modcacherw \
+              GOMODCACHE="$RUNNER_TEMP/gomodcache" go mod download -json "${MODULE}@${SHA}" | jq -r .Version)"
+            revision="$SHA"
+            is_release=false
+            dry_run="$DRY_RUN_INPUT"
+          fi
+          {
+            echo "version=$version"
+            echo "revision=$revision"
+            echo "is-release=$is_release"
+            echo "dry-run=$dry_run"
+          } >> "$GITHUB_OUTPUT"
+          echo "Resolved version ${version} from ${revision} (release: ${is_release}, dry run: ${dry_run})" >> "$GITHUB_STEP_SUMMARY"
+
+  artifacts-cicd:
+    needs: version
+    permissions:
+      contents: read
+      id-token: write
+    uses: aerospike/shared-workflows/.github/workflows/reusable_artifacts-cicd.yaml@2d5c25e61a55016516634c1c75e465d79ec699b4 # v5.2.0
+    with:
+      jf-project: connect
+      jf-build-name: go-micro-aerospike
+      version: ${{ needs.version.outputs.version }}
+      build-type: ${{ needs.version.outputs.is-release == 'true' && 'release' || 'dev' }}
+      gh-source-ref: ${{ needs.version.outputs.revision }}
+      gh-artifact-directory: dist
+      build-env: MOD_VERSION=${{ needs.version.outputs.version }};MOD_REVISION=${{ needs.version.outputs.revision }}
+      # Packs the module zip with the go command from git, then checks it got the expected version.
+      build-script: |
+        set -euo pipefail
+        export GOPROXY=direct GOSUMDB=off GOFLAGS=-modcacherw GOMODCACHE="$RUNNER_TEMP/gomodcache"
+        info="$(cd "$RUNNER_TEMP" && go mod download -json "github.com/aerospike/go-micro-aerospike@${MOD_REVISION}")"
+        got="$(echo "$info" | jq -r .Version)"
+        if [ "$got" != "$MOD_VERSION" ]; then
+          echo "::error::go mod download resolved ${got}, expected ${MOD_VERSION}"
+          exit 1
+        fi
+        mkdir -p dist
+        cp "$(echo "$info" | jq -r .Zip)" "dist/${MOD_VERSION}.zip"
+        echo "$info" | jq -r .Sum
+        ls -la dist
+      oidc-provider-name: gh-aerospike
+      oidc-audience: aerospike
+      dry-run: ${{ needs.version.outputs.dry-run == 'true' }}
+    secrets:
+      gpg-private-key: ${{ secrets.GPG_SECRET_KEY }}
+      gpg-public-key: ${{ secrets.GPG_PUBLIC_KEY }}
+      gpg-key-pass: ${{ secrets.GPG_PASS }}
+
+  # A dev build creates no bundle: a promoted bundle locks its dev-local artifacts, and dev
+  # versions are never promoted.
+  create-release-bundle:
+    needs: [version, artifacts-cicd]
+    if: needs.version.outputs.is-release == 'true'
+    permissions:
+      contents: read
+      id-token: write
+    uses: aerospike/shared-workflows/.github/workflows/reusable_create-release-bundle.yaml@2d5c25e61a55016516634c1c75e465d79ec699b4 # v5.2.0
+    with:
+      jf-project: connect
+      jf-build-names: ${{ needs.artifacts-cicd.outputs.jf-build-name }}:${{ needs.artifacts-cicd.outputs.jf-build-id }}
+      jf-bundle-name: go-micro-aerospike
+      version: ${{ needs.version.outputs.version }}
+      jf-bundle-revision: auto
+      oidc-provider-name: gh-aerospike
+      oidc-audience: aerospike
+
+  promote-dev:
+    needs: create-release-bundle
+    permissions:
+      contents: read
+      id-token: write
+    uses: aerospike/shared-workflows/.github/workflows/reusable_promote-release-bundle.yaml@2d5c25e61a55016516634c1c75e465d79ec699b4 # v5.2.0
+    with:
+      jf-project: connect
+      jf-bundle-name: go-micro-aerospike
+      version: ${{ needs.create-release-bundle.outputs.bundle-version }}
+      target-stage: DEV
+      oidc-provider-name: gh-aerospike
+      oidc-audience: aerospike
+
+  promote-test:
+    needs: [create-release-bundle, promote-dev]
+    permissions:
+      contents: read
+      id-token: write
+    uses: aerospike/shared-workflows/.github/workflows/reusable_promote-release-bundle.yaml@2d5c25e61a55016516634c1c75e465d79ec699b4 # v5.2.0
+    with:
+      jf-project: connect
+      jf-bundle-name: go-micro-aerospike
+      version: ${{ needs.create-release-bundle.outputs.bundle-version }}
+      target-stage: TEST
+      oidc-provider-name: gh-aerospike
+      oidc-audience: aerospike
