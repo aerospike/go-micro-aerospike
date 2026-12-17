@@ -8,8 +8,9 @@ name: Release
 #            minus its leading v must equal it. Deploys, creates the release bundle, and promotes
 #            it to DEV and TEST. TEST -> PROD is done in JFrog by a maintainer.
 #   dev      workflow_dispatch on any branch. Deploys the selected commit under its Go
-#            pseudo-version (v0.0.0-<time>-<hash> style) and creates no release bundle. The
-#            dry-run input builds and signs without uploading.
+#            pseudo-version (v0.0.0-<time>-<hash> style) to go-dev-local and creates no release
+#            bundle. It takes no inputs (checkov CKV_GHA_7), so it is also the way to check the
+#            JFrog setup before the first tag.
 #
 # The module zip is produced by `go mod download` straight from this GitHub repository
 # (GOPROXY=direct), which is the same code path proxy.golang.org uses, so the zip and its h1:
@@ -24,12 +25,6 @@ on:
     tags:
       - v[0-9]+.[0-9]+.[0-9]+*
   workflow_dispatch:
-    inputs:
-      dry-run:
-        description: Build and sign without uploading anything to JFrog
-        required: false
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -47,7 +42,6 @@ jobs:
       version: ${{ steps.v.outputs.version }}
       revision: ${{ steps.v.outputs.revision }}
       is-release: ${{ steps.v.outputs.is-release }}
-      dry-run: ${{ steps.v.outputs.dry-run }}
     steps:
       - name: Harden the runner (Audit all outbound calls)
         uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
@@ -63,7 +57,6 @@ jobs:
           EVENT: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
           SHA: ${{ github.sha }}
-          DRY_RUN_INPUT: ${{ inputs.dry-run }}
         run: |
           set -euo pipefail
           # Gated on the event rather than the ref: a dispatch can also be started from a tag in
@@ -83,7 +76,6 @@ jobs:
             fi
             revision="$version"
             is_release=true
-            dry_run=false
           else
             # The Go pseudo-version of the commit, as the go command (and the public proxy)
             # would compute it. Derived rather than accepted as an input, so a dispatch can
@@ -92,15 +84,13 @@ jobs:
               GOMODCACHE="$RUNNER_TEMP/gomodcache" go mod download -json "${MODULE}@${SHA}" | jq -r .Version)"
             revision="$SHA"
             is_release=false
-            dry_run="$DRY_RUN_INPUT"
           fi
           {
             echo "version=$version"
             echo "revision=$revision"
             echo "is-release=$is_release"
-            echo "dry-run=$dry_run"
           } >> "$GITHUB_OUTPUT"
-          echo "Resolved version ${version} from ${revision} (release: ${is_release}, dry run: ${dry_run})" >> "$GITHUB_STEP_SUMMARY"
+          echo "Resolved version ${version} from ${revision} (release: ${is_release})" >> "$GITHUB_STEP_SUMMARY"
 
   artifacts-cicd:
     needs: version
@@ -132,7 +122,6 @@ jobs:
         ls -la dist
       oidc-provider-name: gh-aerospike
       oidc-audience: aerospike
-      dry-run: ${{ needs.version.outputs.dry-run == 'true' }}
     secrets:
       gpg-private-key: ${{ secrets.GPG_SECRET_KEY }}
       gpg-public-key: ${{ secrets.GPG_PUBLIC_KEY }}
