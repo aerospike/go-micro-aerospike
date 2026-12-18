@@ -1,0 +1,23 @@
+services:
+  aerospike:
+    image: aerospike/aerospike-server:8.1.2.6@sha256:951f971b520a8e5ea1604c84b0282e93c99efe349cd3cd16dd7d6d24c9af51e2
+    cap_drop:
+      - ALL
+    # orca-iac ignore-line=45c2b212-1f4a-44b5-9edb-bb7ea725b5b1
+    cap_add:
+      - SETGID
+      - SETUID
+    ports:
+      - "127.0.0.1:${AEROSPIKE_PORT:-3100}:3000"
+      - "127.0.0.1:${AEROSPIKE_FABRIC_PORT:-3101}:3001"
+      - "127.0.0.1:${AEROSPIKE_HEARTBEAT_PORT:-3102}:3002"
+    volumes:
+      - ./aerospike.conf:/etc/aerospike/aerospike.template.conf:ro
+    security_opt:
+      - label=type:container_t
+      - no-new-privileges:true
+    healthcheck:
+      test: [CMD, asinfo, -v, status]
+      interval: 2s
+      timeout: 3s
+      retries: 30
