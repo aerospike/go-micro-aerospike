@@ -1,6 +1,6 @@
 services:
   aerospike:
-    image: aerospike/aerospike-server:8.1.2.6@sha256:951f971b520a8e5ea1604c84b0282e93c99efe349cd3cd16dd7d6d24c9af51e2
+    image: aerospike/aerospike-server:8.2.0.2-21@sha256:efc554e47965cc8a27f89398f2316d736e7c28ca9c8abb009b891e905f84f75c
     cap_drop:
       - ALL
     # orca-iac ignore-line=45c2b212-1f4a-44b5-9edb-bb7ea725b5b1
