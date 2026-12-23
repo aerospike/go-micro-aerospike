@@ -3,8 +3,8 @@ module github.com/aerospike/go-micro-aerospike
 go 1.26.5
 
 require (
-	github.com/aerospike/aerospike-client-go/v8 v8.9.0
-	go-micro.dev/v6 v6.16.0
+	github.com/aerospike/aerospike-client-go/v8 v8.10.0
+	go-micro.dev/v6 v6.18.0
 )
 
 require (
